@@ -18,14 +18,17 @@
 #
 # 環境変数:
 #   MIND_SRC_ENCODING  ソースの文字コード（既定: UTF-8）
-#   MIND_BUILD_DIR     影ディレクトリの場所（既定: <ソースの場所>/.mindbuild）
-#   MIND_KEEP_BUILD    0 なら影ディレクトリを削除（既定: 1 = 残す）
+#   MIND_BUILD_DIR     変換済みソースと成果物の保存先（既定: <ソースの場所>/.mindbuild）
+#   MIND_KEEP_BUILD    0 なら保存先への書き戻しを省略（既定: 1 = 保存）
 
 set -uo pipefail
 
 readonly PROG="${0##*/}"
+wrapper_dir="${BASH_SOURCE[0]%/*}"
+[[ "${BASH_SOURCE[0]}" == */* ]] || wrapper_dir=.
+source "${wrapper_dir}/mind-args.sh" || exit 1
 
-die() { echo "${PROG}: $*" >&2; exit 1; }
+die() { printf '%s: %s\n' "${PROG}" "$*" >&2; exit 1; }
 
 # ファイルを同じディレクトリ内の一時ファイルへ複写してから置き換える。
 # 宛先がシンボリックリンクでもリンク先をたどらず、リンクそのものを置き換える。
@@ -34,7 +37,7 @@ atomic_copy() {
     local destination="$2"
     local dir tmp
 
-    dir="$(dirname "${destination}")"
+    dir="${destination%/*}"
     tmp="$(mktemp "${dir}/.mindc-copy.XXXXXX")" \
         || die "一時ファイルを作成できません: ${dir}"
     if ! cp --preserve=mode,timestamps -- "${source}" "${tmp}"; then
@@ -45,6 +48,33 @@ atomic_copy() {
         rm -f -- "${tmp}"
         die "ファイルを置き換えられません: ${destination}"
     fi
+}
+
+# O_PATH で実体を固定する。ファイルの種類とリンクの到達先を確認してから、
+# 同じファイル記述子を経由して複写する。
+copy_source() {
+    perl -e '
+        use strict;
+        use warnings;
+        use constant O_PATH => 0x200000; # Linux x86
+        my ($root, $path, $output) = @ARGV;
+        my $prefix = $root eq "/" ? "/" : "$root/";
+
+        sysopen(my $file, $path, O_PATH) or exit 1;
+        my $descriptor = "/proc/self/fd/" . fileno($file);
+        my $target = readlink($descriptor);
+        exit 1 unless defined($target) && index($target, $prefix) == 0 && -f $file;
+
+        open(STDIN, "<", $descriptor) or exit 1;
+        exec { "cp" } "cp", "--preserve=mode,timestamps", "--", "/proc/self/fd/0", $output;
+    ' -- "$@"
+}
+
+# 同じフォルダーに書き戻す mindc 同士で実行ファイルと中間ファイルが混ざらないようにする。
+lock_output_directory() {
+    local lock_fd
+    exec {lock_fd}<. || die "保存先を開けません: $PWD"
+    flock --exclusive "$lock_fd" || die "保存先をロックできません: $PWD"
 }
 
 usage() {
@@ -68,19 +98,17 @@ esac
 SRC_ENC="${MIND_SRC_ENCODING:-UTF-8}"
 
 target="$1"; shift
-libs=("$@")
+check_arguments "$@"
 
-# .src を補って実体を決める
-if [[ -f "${target}" ]]; then
-    src_path="${target}"
-elif [[ -f "${target}.src" ]]; then
-    src_path="${target}.src"
-else
-    die "ソースが見つかりません: ${target} (または ${target}.src)"
+# コマンド置換でパスの末尾の改行を落とさない。相対の保存先は元の CWD を基準にする。
+cd -P -- . || die "カレントディレクトリを解決できません"
+requested_build_dir="${MIND_BUILD_DIR:-}"
+if [[ -n "${requested_build_dir}" && "${requested_build_dir}" != /* ]]; then
+    requested_build_dir="$PWD/${requested_build_dir}"
 fi
+[[ "${target}" == /* ]] || target="$PWD/${target}"
 
-src_dir="$(cd "$(dirname "${src_path}")" && pwd -P)"
-src_file="$(basename "${src_path}")"
+src_file="${target##*/}"
 base="${src_file%.src}"
 
 # Mind はソース名を実行ファイル名にそのまま使う。パスとして特別な `.` / `..`、
@@ -89,102 +117,103 @@ if [[ ! "${base}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
     die "ソースのファイル名は英数字または _ で始まる ASCII 名にしてください（現在: ${src_file}）"
 fi
 
+cd -P -- "${target%/*}/" || die "ソースフォルダーを開けません: ${target%/*}"
+src_dir=$PWD
+[[ -e "./${base}.src" || -L "./${base}.src" ]] || die "ソースが見つかりません: ${src_dir}/${base}.src"
+
 keep_build="${MIND_KEEP_BUILD:-1}"
 [[ "${keep_build}" == "0" || "${keep_build}" == "1" ]] \
     || die "MIND_KEEP_BUILD は 0 または 1 を指定してください"
 
-requested_build_dir="${MIND_BUILD_DIR:-${src_dir}/.mindbuild}"
-[[ ! -L "${requested_build_dir}" ]] \
-    || die "ビルドディレクトリにシンボリックリンクは使えません: ${requested_build_dir}"
-mkdir -p -- "${requested_build_dir}" \
-    || die "ビルドディレクトリを作成できません: ${requested_build_dir}"
-requested_build_dir="$(cd "${requested_build_dir}" && pwd -P)" \
+requested_build_dir="${requested_build_dir:-${src_dir}/.mindbuild}"
+IFS= read -r -d '' lexical_build_dir < <(realpath -msz -- "${requested_build_dir}") \
     || die "ビルドディレクトリを解決できません: ${requested_build_dir}"
+IFS= read -r -d '' physical_build_dir < <(realpath -mz -- "${requested_build_dir}") \
+    || die "ビルドディレクトリを解決できません: ${requested_build_dir}"
+[[ "${lexical_build_dir}" == "${physical_build_dir}" && ! -L "${lexical_build_dir}" ]] \
+    || die "ビルドディレクトリにシンボリックリンクは使えません: ${requested_build_dir}"
+requested_build_dir="${physical_build_dir}"
 
 [[ "${requested_build_dir}" != "/" ]] || die "ルートディレクトリはビルド先にできません"
 [[ "${requested_build_dir}" != "${src_dir}" ]] \
     || die "ソースディレクトリ自体はビルド先にできません"
 
-ephemeral_build_dir=""
-if [[ "${keep_build}" == "0" ]]; then
-    # 利用者が指定したディレクトリそのものは決して再帰削除しない。
-    # mindc が作った一時サブディレクトリだけを終了時に片づける。
-    build_dir="$(mktemp -d "${requested_build_dir}/mindc.XXXXXX")" \
-        || die "一時ビルドディレクトリを作成できません: ${requested_build_dir}"
-    ephemeral_build_dir="${build_dir}"
-else
-    build_dir="${requested_build_dir}"
-fi
+mkdir -p -- "${requested_build_dir}" \
+    || die "ビルドディレクトリを作成できません: ${requested_build_dir}"
 
-cleanup() {
-    if [[ -n "${ephemeral_build_dir}" ]]; then
-        cd / 2>/dev/null || true
-        rm -rf -- "${ephemeral_build_dir}"
-    fi
-}
-trap cleanup EXIT
+# 既存のビルド成果物やリンクを、コンパイラの読み書きする場所に持ち込まない。
+work_dir="$(mktemp -d /tmp/mindc.XXXXXX)" || die "一時ビルドディレクトリを作成できません"
+trap 'rm -rf -- "$work_dir"' EXIT
+build_dir="${work_dir}/build"
+mkdir -- "${build_dir}" || die "一時ビルドディレクトリを作成できません: ${build_dir}"
 
 # --- 1. ソースを EUC-JP へ変換して影ディレクトリに配置 -----------------------
 shopt -s nullglob
-converted=0
-for f in "${src_dir}"/*.src; do
-    name="$(basename "${f}")"
+raw="${work_dir}/source"
+for f in ./*.src; do
+    name="${f##*/}"
     dest="${build_dir}/${name}"
-    tmp="$(mktemp "${build_dir}/.mindc-source.XXXXXX")" \
+    copy_source "${src_dir}" "${f}" "${raw}" \
+        || die "ソースフォルダー内の通常ファイルを読み込めません: ${name}"
+    tmp="$(mktemp "${work_dir}/converted.XXXXXX")" \
         || die "一時ファイルを作成できません: ${build_dir}"
 
-    if iconv -f "${SRC_ENC}" -t EUC-JP "${f}" > "${tmp}" 2>/dev/null; then
-        mv -fT -- "${tmp}" "${dest}" || { rm -f -- "${tmp}"; die "変換結果を配置できません: ${dest}"; }
-        converted=$((converted + 1))
-        continue
+    if iconv -f "${SRC_ENC}" -t EUC-JP "${raw}" > "${tmp}" 2>/dev/null; then
+        mv -fT -- "${tmp}" "${dest}" || die "変換結果を配置できません: ${dest}"
+    elif iconv -f EUC-JP -t EUC-JP "${raw}" > /dev/null 2>&1; then
+        # すでに EUC-JP なら検証した複写をそのまま使う。
+        mv -fT -- "${raw}" "${dest}" || die "変換結果を配置できません: ${dest}"
+    else
+        die "${name} を ${SRC_ENC} から EUC-JP に変換できませんでした（EUC-JP に無い文字が含まれている可能性があります）"
     fi
-    rm -f -- "${tmp}"
-
-    # 変換に失敗した場合、すでに EUC-JP ならそのまま使う
-    if iconv -f EUC-JP -t EUC-JP "${f}" > /dev/null 2>&1; then
-        atomic_copy "${f}" "${dest}"
-        converted=$((converted + 1))
-        continue
-    fi
-
-    die "${name} を ${SRC_ENC} から EUC-JP に変換できませんでした（EUC-JP に無い文字が含まれている可能性があります）"
+    rm -f -- "${raw}" "${tmp}" || die "一時ファイルを削除できません: ${name}"
 done
-shopt -u nullglob
-
-(( converted > 0 )) || die "${src_dir} に *.src がありません"
+[[ -f "${build_dir}/${base}.src" ]] || die "ソースを準備できません: ${base}.src"
 
 # --- 2. 影ディレクトリで mind を実行 ----------------------------------------
-cd "${build_dir}" || die "cd に失敗: ${build_dir}"
-
-# .inf（インフォメーションファイル）は文法エラー時のみ生成される。
-# 前回の残骸があると誤検出するので必ず消してから実行する。
-rm -f "${base}.inf"
-
-set -o pipefail
-mind "${base}" ${libs[@]+"${libs[@]}"} 2>&1 | iconv -f EUC-JP -t UTF-8 -c
+(cd -- "${build_dir}" && mind "${base}" "$@") 2>&1 | iconv -f EUC-JP -t UTF-8 -c
 status="${PIPESTATUS[0]}"
+
+artifacts=()
+for ext in .mco .sym .his .inf ''; do
+    artifact="${build_dir}/${base}${ext}"
+    [[ -e "${artifact}" || -L "${artifact}" ]] || continue
+    [[ -f "${artifact}" && ! -L "${artifact}" ]] \
+        || die "不正な成果物です（通常ファイルではありません）: ${base}${ext}"
+    artifacts+=("${artifact}")
+done
+
+if [[ "${keep_build}" == "1" ]]; then
+    (
+        cd -P -- "${requested_build_dir}" || die "ビルドディレクトリを開けません: ${requested_build_dir}"
+        [[ "$PWD" == "${requested_build_dir}" ]] || die "ビルドディレクトリが変更されました: ${requested_build_dir}"
+        lock_output_directory
+        if [[ ! -f "${build_dir}/${base}.inf" ]]; then
+            rm -f -- "./${base}.inf" || die "以前の診断ファイルを削除できません: ${base}.inf"
+        fi
+        for artifact in "${build_dir}"/*.src "${artifacts[@]}"; do
+            atomic_copy "${artifact}" "./${artifact##*/}"
+        done
+    ) || exit 1
+fi
 
 if (( status != 0 )); then
     # 文法エラー時は .inf（インフォメーションファイル）が生成される。
     # 中身を UTF-8 で表示したうえで、原本はそのまま元のディレクトリへ書き戻す。
-    if [[ -e "${base}.inf" ]]; then
+    if [[ -f "${build_dir}/${base}.inf" ]]; then
         echo "${PROG}: --- ${base}.inf ---" >&2
-        iconv -f EUC-JP -t UTF-8 -c "${base}.inf" >&2
-        [[ -f "${base}.inf" && ! -L "${base}.inf" ]] \
-            || die "不正な成果物です（通常ファイルではありません）: ${base}.inf"
-        atomic_copy "${base}.inf" "${src_dir}/${base}.inf"
+        iconv -f EUC-JP -t UTF-8 -c "${build_dir}/${base}.inf" >&2
+        lock_output_directory
+        atomic_copy "${build_dir}/${base}.inf" "./${base}.inf"
     fi
     echo "${PROG}: コンパイルに失敗しました (exit=${status})" >&2
     exit "${status}"
 fi
 
 # --- 3. 成果物を元のディレクトリへ書き戻す ----------------------------------
-for ext in '' .mco .sym .his .inf; do
-    artifact="${base}${ext}"
-    [[ -e "${artifact}" || -L "${artifact}" ]] || continue
-    [[ -f "${artifact}" && ! -L "${artifact}" ]] \
-        || die "不正な成果物です（通常ファイルではありません）: ${artifact}"
-    atomic_copy "${artifact}" "${src_dir}/${artifact}"
+lock_output_directory
+for artifact in "${artifacts[@]}"; do
+    atomic_copy "${artifact}" "./${artifact##*/}"
 done
 
 echo "${PROG}: ${src_dir}/${base} を生成しました" >&2

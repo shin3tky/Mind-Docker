@@ -120,10 +120,12 @@ cd "${workdir}/security" || fail "cd に失敗しました"
 cp "${SAMPLES}/hello.src" . || fail "サンプルを複写できませんでした"
 printf '保持する内容\n' > protected
 ln -s ../protected .mindbuild/hello.src
+ln -s ../protected .mindbuild/hello.mco
 ln -s protected hello
 
 mindc hello.src file || fail "リンクを含む場所でのコンパイルに失敗しました"
 [[ ! -L .mindbuild/hello.src ]] || fail "変換先のシンボリックリンクが残っています"
+[[ -f .mindbuild/hello.mco && ! -L .mindbuild/hello.mco ]] || fail "中間ファイルが安全に置換されていません"
 [[ ! -L hello && -x hello ]] || fail "成果物のシンボリックリンクが安全に置換されていません"
 grep -q '保持する内容' protected || fail "シンボリックリンク先が上書きされました"
 
@@ -135,6 +137,9 @@ ln -s custom-build linked-build
 if MIND_BUILD_DIR="${workdir}/security/linked-build" mindc hello.src file >/dev/null 2>&1; then
     fail "シンボリックリンクをビルド先として受け入れました"
 fi
+if MIND_BUILD_DIR="${workdir}/security/linked-build/nested" mindc hello.src file >/dev/null 2>&1; then
+    fail "シンボリックリンク配下をビルド先として受け入れました"
+fi
 
 printf '残すファイル\n' > custom-build/sentinel
 MIND_BUILD_DIR="${workdir}/security/custom-build" MIND_KEEP_BUILD=0 mindc hello.src file \
@@ -143,6 +148,57 @@ grep -q '残すファイル' custom-build/sentinel || fail "既存ビルドデ�
 if find custom-build -mindepth 1 -maxdepth 1 -type d -name 'mindc.*' | grep -q .; then
     fail "一時ビルドディレクトリが残っています"
 fi
+
+# --- (6) パス・リンク・ファイル種別 -----------------------------------------
+echo "=== (6) 空白と改行を含むパスで動作し、ソースの参照先を検査する ==="
+source_dir="${workdir}/"$'空白を 含むフォルダー\r\n'
+build_dir="${source_dir}/"$'変換先 \n'
+mkdir -- "${source_dir}" || fail "ソースフォルダーを作成できません"
+cp -- "${SAMPLES}/greet.src" "${source_dir}/greet.src" || fail "サンプルを複写できません"
+ln -s greet.src "${source_dir}/alias.src" || fail "ソースへのリンクを作成できません"
+MIND_BUILD_DIR="${build_dir}" mindc "${source_dir}/greet.src" file || fail "空白と改行を含むパスでビルドできません"
+[[ -f "${build_dir}/alias.src" && ! -L "${build_dir}/alias.src" ]] || fail "フォルダー内へのリンクを変換できません"
+printf '世界\n' > "${source_dir}/input file.txt"
+(cd -P -- "${source_dir}" && mindrun greet < 'input file.txt') > path.out \
+    || fail "ファイル名での実行に失敗しました"
+grep -q '世界さん、こんにちは' path.out || fail "空白を含むパスで期待した出力が得られませんでした"
+if mindrun "${source_dir}" >/dev/null 2>&1; then
+    fail "ディレクトリを実行ファイルとして受け入れました"
+fi
+
+ln -s "${workdir}/utf8/hello.src" "${source_dir}/outside.src" || fail "検証用のリンクを作成できません"
+if mindc "${source_dir}/greet.src" file > path-check.out 2>&1; then
+    fail "フォルダー外へのソースリンクを受け入れました"
+fi
+grep -Fq '通常ファイルを読み込めません' path-check.out || fail "外部リンクのエラーを確認できません"
+rm -- "${source_dir}/outside.src"
+mkfifo -- "${source_dir}/pipe.src" || fail "検証用の FIFO を作成できません"
+timeout 5 mindc "${source_dir}/greet.src" file > path-check.out 2>&1
+[[ $? == 1 ]] || fail "ソースに含まれる FIFO を拒否できません"
+grep -Fq '通常ファイルを読み込めません' path-check.out || fail "FIFO のエラーを確認できません"
+
+# --- (7) 引数の上限 ---------------------------------------------------------
+echo "=== (7) mindc と mindrun が引数の上限を検査する ==="
+reject_arguments() {
+    local message="$1"; shift
+    if "$@" < /dev/null > argument-check.out 2>&1; then
+        fail "上限を超える引数を受け入れました: $1"
+    fi
+    grep -Fq "${message}" argument-check.out || fail "引数の上限エラーを確認できません: $1"
+}
+
+empty_args=()
+for (( i=0; i<257; i++ )); do empty_args+=(''); done
+printf -v long_arg '%4096s' ''
+long_arg="${long_arg// /a}"
+mindrun ./hello "${empty_args[@]:0:256}" < /dev/null > /dev/null || fail "上限個数の引数で起動できません"
+mindrun ./hello "$long_arg" "$long_arg" "$long_arg" "${long_arg:0:4092}" < /dev/null > /dev/null \
+    || fail "上限サイズの引数で起動できません"
+for wrapper in mindc mindrun; do
+    reject_arguments '256 個まで' "$wrapper" hello "${empty_args[@]}"
+    reject_arguments '4096 バイトまで' "$wrapper" hello "${long_arg}a"
+    reject_arguments '16384 バイトまで' "$wrapper" hello "$long_arg" "$long_arg" "$long_arg" "${long_arg:0:4093}"
+done
 
 echo ""
 echo "${PROG}: OK - この環境で Mind が動作しています"
