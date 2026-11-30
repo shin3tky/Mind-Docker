@@ -16,6 +16,7 @@ COMPOSE  ?= docker compose
 DOCKER   ?= docker
 TARBALL  ?= vendor/mind-for-linux-8.0.08.tgz
 PLATFORM ?= linux/amd64
+export TARBALL
 
 .PHONY: help doctor check build selftest hello greet hello-raw inspect shell clean distclean
 
@@ -31,13 +32,15 @@ doctor:
 	  || { echo "NG: 32bit x86 バイナリを実行できません。README のトラブルシュートを参照してください。"; exit 1; }
 
 check:
-	@test -f $(TARBALL) || { \
-	  echo "ERROR: $(TARBALL) がありません。vendor/README.md の手順で配置してください。"; \
-	  exit 1; }
-	@test -f $(TARBALL).sha256 || { \
-	  echo "ERROR: $(TARBALL).sha256 がありません。vendor/README.md の手順で配置してください。"; \
-	  exit 1; }
-	@cd $(dir $(TARBALL)) && shasum -a 256 -c $(notdir $(TARBALL)).sha256
+	@tarball=$$TARBALL; \
+	case "$$tarball" in /*) ;; *) tarball="./$$tarball";; esac; \
+	test -f "$$tarball" || { \
+	  printf 'ERROR: %s がありません。vendor/README.md の手順で配置してください。\n' "$$tarball"; \
+	  exit 1; }; \
+	test -f "$$tarball.sha256" || { \
+	  printf 'ERROR: %s.sha256 がありません。vendor/README.md の手順で配置してください。\n' "$$tarball"; \
+	  exit 1; }; \
+	cd "$${tarball%/*}/" && shasum -a 256 -c -- "$${tarball##*/}.sha256"
 
 build: check
 	$(COMPOSE) build mind

@@ -16,6 +16,11 @@
 set -uo pipefail
 
 readonly PROG="${0##*/}"
+wrapper_dir="${BASH_SOURCE[0]%/*}"
+[[ "${BASH_SOURCE[0]}" == */* ]] || wrapper_dir=.
+source "${wrapper_dir}/mind-args.sh" || exit 1
+
+die() { printf '%s: %s\n' "${PROG}" "$*" >&2; exit 1; }
 
 if [[ $# -eq 0 ]]; then
     echo "使い方: ${PROG} <実行ファイル> [引数 ...]" >&2
@@ -27,15 +32,11 @@ if [[ "${1}" == "-h" || "${1}" == "--help" ]]; then
 fi
 
 target="$1"; shift
+check_arguments "$@"
 
-if [[ ! -x "${target}" ]]; then
-    if [[ -x "./${target}" ]]; then
-        target="./${target}"
-    else
-        echo "${PROG}: 実行できません: ${target}" >&2
-        exit 1
-    fi
-fi
+[[ -n "${target}" ]] || die "実行ファイルを指定してください"
+[[ "${target}" == */* ]] || target="./${target}"
+[[ -f "${target}" && -x "${target}" ]] || die "実行できません: ${target}"
 
 MINDCONV="${MIND_CONV:-mindconv}"
 command -v "${MINDCONV}" > /dev/null 2>&1 || MINDCONV=""
@@ -49,13 +50,13 @@ conv() {
     fi
 }
 
-tmpdir="$(mktemp -d)"
+tmpdir="$(mktemp -d)" || die "一時ディレクトリを作成できません"
 in_fifo="${tmpdir}/stdin"
-mkfifo "${in_fifo}" || { echo "${PROG}: FIFO を作成できません" >&2; rm -rf "${tmpdir}"; exit 1; }
+mkfifo -- "${in_fifo}" || { rm -rf -- "${tmpdir}"; die "FIFO を作成できません"; }
 
 cleanup() {
     [[ -n "${conv_pid:-}" ]] && kill "${conv_pid}" 2> /dev/null
-    rm -rf "${tmpdir}"
+    rm -rf -- "${tmpdir}"
 }
 trap cleanup EXIT
 
