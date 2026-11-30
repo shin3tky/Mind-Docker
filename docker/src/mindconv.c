@@ -176,8 +176,11 @@ int main(int argc, char **argv)
                 done = 1;                   /* 途中で切れた文字: 次の read を待つ */
                 break;
             case EILSEQ:
-                ip++;                       /* 変換できないバイトは読み飛ばす */
-                ileft--;
+                /* iconv が入力を消費し切ってから EILSEQ を返す場合もある。 */
+                if (ileft > 0) {
+                    ip++;                   /* 変換できないバイトは読み飛ばす */
+                    ileft--;
+                }
                 break;
             default:
                 fprintf(stderr, "%s: 変換に失敗しました: %s\n", prog, strerror(err));
@@ -191,7 +194,9 @@ int main(int argc, char **argv)
             break;
         }
 
-        memmove(in, ip, ileft);
+        if (ileft > 0) {
+            memmove(in, ip, ileft);
+        }
         have = ileft;
 
         /*
