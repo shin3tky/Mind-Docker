@@ -18,7 +18,7 @@ ARG BASE_PLATFORM=linux/amd64
 # base: 64bit OS + 32bit ランタイム + EUC-JP ロケール
 # ---------------------------------------------------------------------------
 # bookworm-slim の OCI index を digest で固定する。index は amd64 / 386 の両方を含む。
-FROM --platform=${BASE_PLATFORM} debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS base
+FROM --platform=${BASE_PLATFORM} debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS base
 
 ENV DEBIAN_FRONTEND=noninteractive \
     MIND_HOME=/opt/mind \
